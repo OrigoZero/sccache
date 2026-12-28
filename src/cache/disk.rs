@@ -168,9 +168,19 @@ impl CacheStorage for DiskCache {
     async fn get_path(&self, key: &str) -> Result<GetPathResult> {
         let rel_path = make_key_path(key);
         let lru = self.lru.clone();
+        let rw_mode = self.rw_mode;
         self.pool
             .spawn_blocking(move || {
                 let path = lru.lock().unwrap().get_or_init()?.get_abs_path(&rel_path);
+                // The reader opens the file itself. The times say it was used, by which a
+                // cache opened later on this directory orders its entries. They are best
+                // effort: the reader answers for a file that is gone.
+                if let (Some(path), CacheMode::ReadWrite) = (&path, rw_mode) {
+                    let now = filetime::FileTime::now();
+                    if let Err(e) = filetime::set_file_times(path, now, now) {
+                        debug!("DiskCache::get_path({:?}): times not set: {}", path, e);
+                    }
+                }
                 Ok(match path {
                     Some(p) => GetPathResult::Found(p),
                     None => GetPathResult::Miss,
@@ -392,6 +402,38 @@ mod tests {
         let (hit, _) = f.runtime.block_on(reader.get_with_raw(KEY)).unwrap();
         assert!(matches!(hit, Cache::Hit(_)));
         f.assert_untouched();
+    }
+
+    #[test]
+    fn test_read_only_get_path_leaves_entry_untouched() {
+        let f = read_only_fixture(Stored::CompileEntry);
+        let found = f.runtime.block_on(f.reader().get_path(KEY)).unwrap();
+        assert!(matches!(found, GetPathResult::Found(p) if p == f.entry));
+        f.assert_untouched();
+    }
+
+    /// A cache opened on a directory evicts by the files' times. An entry a client was
+    /// given the path of is a used one, and stays when an entry stored later goes.
+    #[test]
+    fn test_get_path_keeps_the_entry_when_the_cache_is_opened_again() {
+        const LATER: &str = "bbbb";
+        let f = read_only_fixture(Stored::CompileEntry);
+        let writer = disk_cache(f.dir.path(), &f.runtime, CacheMode::ReadWrite);
+        f.runtime
+            .block_on(writer.put(LATER, CacheWrite::new()))
+            .unwrap();
+        let later = f.dir.path().join(make_key_path(LATER));
+        let between = filetime::FileTime::from_unix_time(1_100_000_000, 0);
+        filetime::set_file_times(&later, between, between).unwrap();
+
+        let found = f.runtime.block_on(writer.get_path(KEY)).unwrap();
+        assert!(matches!(found, GetPathResult::Found(_)));
+
+        // Room for one of the two entries.
+        let size = std::fs::metadata(&f.entry).unwrap().len();
+        let opened = crate::lru_disk_cache::LruDiskCache::new(f.dir.path(), size).unwrap();
+        assert!(opened.contains_key(make_key_path(KEY)));
+        assert!(!opened.contains_key(make_key_path(LATER)));
     }
 
     #[test]
