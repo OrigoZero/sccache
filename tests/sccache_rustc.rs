@@ -130,6 +130,57 @@ fn rmeta_notification_delivery_on_miss_and_hit(port: u16, client_side: bool) {
     }
 }
 
+/// The library a compile is answered with is the one the compiler writes in the
+/// compile's own environment.
+#[test]
+fn test_rustc_bootstrap_is_answered_with_its_own_library() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("lib.rs"), b"pub fn one() -> u32 { 1 }").unwrap();
+    let port = 4324;
+    drop(StopServer(port));
+    let _stop_server = StopServer(port);
+
+    let compile = |bootstrap: Option<&str>, through_sccache: bool| {
+        let out = root.join("out");
+        let _ = fs::remove_dir_all(&out);
+        create_dir(&out).unwrap();
+        let mut command = if through_sccache {
+            let mut sccache = cargo_bin_cmd!("sccache");
+            sccache.arg("rustc");
+            sccache
+        } else {
+            assert_cmd::Command::new("rustc")
+        };
+        command
+            .current_dir(root)
+            .env("SCCACHE_DIR", root.join("sccache"))
+            .env("SCCACHE_SERVER_PORT", port.to_string())
+            .env("SCCACHE_CLIENT_SIDE", "1")
+            .env_remove("SCCACHE_SERVER_UDS")
+            .env_remove("RUSTC_BOOTSTRAP")
+            .envs(bootstrap.map(|v| ("RUSTC_BOOTSTRAP", v)))
+            .args(["--crate-name", "one", "--crate-type", "lib"])
+            .args(["--emit=metadata,link,dep-info", "lib.rs", "--out-dir"])
+            .arg(&out)
+            .assert()
+            .success();
+        fs::read(out.join("libone.rmeta")).unwrap()
+    };
+
+    let plain = compile(None, false);
+    let bootstrap = compile(Some("1"), false);
+    assert!(plain != bootstrap, "rustc writes one library for both");
+    for (run, value, written) in [
+        ("a miss without it", None, &plain),
+        ("a miss with it", Some("1"), &bootstrap),
+        ("a hit without it", None, &plain),
+        ("a hit with it", Some("1"), &bootstrap),
+    ] {
+        assert!(compile(value, true) == *written, "{run}");
+    }
+}
+
 fn create_mock_rustc(dir: PathBuf) {
     let bin = dir.join("bin");
     create_dir_all(&bin).unwrap();
