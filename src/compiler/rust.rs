@@ -2229,7 +2229,8 @@ where
         }
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
-        //    since those are not listed in dep-info but affect cacheability.
+        //    since those are not listed in dep-info but affect cacheability, and
+        //    `RUSTC_BOOTSTRAP`, which rustc hashes into the crate and lists nowhere.
         //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
         //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
         //    With basedirs configured, the compile's Cargo build root counts as one more for
@@ -2269,7 +2270,7 @@ where
             .collect();
         env_vars.sort();
         for (var, val) in env_vars.iter() {
-            if !var.starts_with("CARGO_") {
+            if !var.starts_with("CARGO_") && var != "RUSTC_BOOTSTRAP" {
                 continue;
             }
 
@@ -5229,6 +5230,43 @@ foo.rs:
         // The same state keeps its key.
         assert_eq!(unset, key(None));
         assert_eq!(empty, key(Some("".into())));
+    }
+
+    /// rustc writes a crate's hash from `RUSTC_BOOTSTRAP` too, and names the variable
+    /// neither in dep-info nor in its arguments.
+    #[test]
+    fn test_hash_rustc_bootstrap() {
+        let f = TestFixture::new();
+        let key = |val: Option<&str>| {
+            let env_vars: Vec<(OsString, OsString)> = val
+                .iter()
+                .map(|v| ("RUSTC_BOOTSTRAP".into(), v.into()))
+                .collect();
+            hash_key_with(
+                &f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false),
+            )
+        };
+        let unset = key(None);
+        let set = key(Some("1"));
+        assert_ne!(unset, set);
+        assert_ne!(set, key(Some("foo")));
+        assert_eq!(unset, key(None));
+        assert_eq!(set, key(Some("1")));
     }
 
     /// SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS keeps a crate that read a listed env-dep keyed
